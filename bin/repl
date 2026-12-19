@@ -2,7 +2,137 @@
 
 set -euo pipefail
 
-device=$(ls -1 -t /dev/tty.usbmodem*)
+main() {
+  local device=''
+  local baud_rate="${CIRCUITPY_BAUD_RATE:-115200}"
 
-# Reattach to an existing session if one exists; otherwise create a new one
-screen -D -R -S circuitpython "$device" 115200
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      --)
+        shift
+        break
+        ;;
+      -*)
+        usage_error "Unknown option: \"$1\"."
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+
+  if [ "$#" -gt 1 ]; then
+    usage_error "Expected at most one device path, got $# arguments."
+  fi
+
+  if [ "$#" -eq 1 ]; then
+    if [ -z "$1" ]; then
+      usage_error 'Device path must not be empty.'
+    fi
+    device="$1"
+  else
+    device="${CIRCUITPY_SERIAL_DEVICE:-}"
+  fi
+
+  case "$baud_rate" in
+    ''|0*|*[!0-9]*)
+      error "Invalid CIRCUITPY_BAUD_RATE \"$baud_rate\": expected a positive integer (for example, 115200)."
+      exit 2
+      ;;
+  esac
+
+  if ! command -v screen >/dev/null 2>&1; then
+    error 'screen is not installed on this computer. screen is used to connect to the CircuitPython REPL. Install it using your OS package manager.'
+    exit 1
+  fi
+
+  if [ -n "$device" ]; then
+    if [ ! -e "$device" ]; then
+      error "Serial device not found at \"$device\". Make sure your device is connected with a USB data cable, or check the path passed as an argument or in CIRCUITPY_SERIAL_DEVICE."
+      exit 1
+    fi
+  else
+    device="$(detect_serial_device)"
+  fi
+
+  # Reattach to an existing session if one exists; otherwise create a new one
+  exec screen -D -R -S circuitpython "$device" "$baud_rate"
+}
+
+detect_serial_device() {
+  local device_directory="${CIRCUITPY_DEV_DIR:-/dev}"
+  local device_pattern=''
+  local -a devices=()
+  local candidate=''
+
+  device_directory="$(trim_trailing_slashes "$device_directory")"
+
+  shopt -s nullglob
+  if [[ "${OSTYPE:-}" == darwin* ]]; then
+    device_pattern="$device_directory/tty.usbmodem*"
+    devices=("$device_directory"/tty.usbmodem*)
+  elif [[ "${OSTYPE:-}" == linux* ]]; then
+    device_pattern="$device_directory/ttyACM*"
+    devices=("$device_directory"/ttyACM*)
+  else
+    shopt -u nullglob
+    error "Unsupported operating system: \"${OSTYPE:-unknown}\". Automatic serial detection supports macOS and Linux; pass a device path or set CIRCUITPY_SERIAL_DEVICE."
+    return 1
+  fi
+  shopt -u nullglob
+
+  if [ "${#devices[@]}" -eq 0 ]; then
+    error "Could not detect a CircuitPython serial device matching \"$device_pattern\". Make sure your device is connected with a USB data cable, or specify a path as an argument or in CIRCUITPY_SERIAL_DEVICE."
+    return 1
+  fi
+
+  if [ "${#devices[@]}" -gt 1 ]; then
+    error 'Multiple CircuitPython serial devices found:'
+    for candidate in "${devices[@]}"; do
+      error "  $candidate"
+    done
+    error 'Pass a device path or set CIRCUITPY_SERIAL_DEVICE to choose one.'
+    return 1
+  fi
+
+  printf '%s\n' "${devices[0]}"
+}
+
+trim_trailing_slashes() {
+  local path="$1"
+  while [ "${#path}" -gt 1 ] && [ "${path%/}" != "$path" ]; do
+    path="${path%/}"
+  done
+  printf '%s\n' "$path"
+}
+
+usage_error() {
+  error "$1"
+  usage >&2
+  exit 2
+}
+
+usage() {
+  local program_name="${0##*/}"
+  printf '%s\n' \
+    "Usage: $program_name [OPTIONS] [DEVICE]" \
+    '' \
+    "Connect to a CircuitPython device's serial REPL using screen." \
+    '' \
+    'Options:' \
+    '  -h, --help                 Show this help message and exit' \
+    '' \
+    'Environment variables:' \
+    '  CIRCUITPY_SERIAL_DEVICE    Serial device path if DEVICE is omitted' \
+    '  CIRCUITPY_BAUD_RATE        Serial baud rate (default: 115200)'
+}
+
+error() {
+  printf '%s\n' "$*" >&2
+}
+
+main "$@"

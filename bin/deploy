@@ -2,50 +2,266 @@
 
 set -euo pipefail
 
-script_directory="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-project_directory="$script_directory/.."
+main() {
+  local install_dependencies=false
+  local dry_run=false
+  local project_directory=''
+  local device_path=''
+  local requirements_file=''
+  local should_install_dependencies=false
+  local -a rsync_args=()
 
-install_dependencies=false
-while getopts ":d" opt; do
-  case $opt in
-    d)
-      install_dependencies=true
-      ;;
-    *)
-      ;;
-  esac
-done
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -d|--install-dependencies)
+        install_dependencies=true
+        shift
+        ;;
+      -n|--dry-run)
+        dry_run=true
+        shift
+        ;;
+      -p|--project-dir)
+        if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+          usage_error "Option \"$1\" requires a non-empty directory path."
+        fi
+        project_directory="$2"
+        shift 2
+        ;;
+      --project-dir=*)
+        project_directory="${1#--project-dir=}"
+        if [ -z "$project_directory" ]; then
+          usage_error 'Option "--project-dir" requires a non-empty directory path.'
+        fi
+        shift
+        ;;
+      --device-path)
+        if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+          usage_error 'Option "--device-path" requires a non-empty directory path.'
+        fi
+        device_path="$2"
+        shift 2
+        ;;
+      --device-path=*)
+        device_path="${1#--device-path=}"
+        if [ -z "$device_path" ]; then
+          usage_error 'Option "--device-path" requires a non-empty directory path.'
+        fi
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      --)
+        shift
+        if [ "$#" -gt 0 ]; then
+          usage_error "Unexpected argument: \"$1\"."
+        fi
+        ;;
+      -*)
+        usage_error "Unknown option: \"$1\"."
+        ;;
+      *)
+        usage_error "Unexpected argument: \"$1\"."
+        ;;
+    esac
+  done
 
-if ! command -v rsync &> /dev/null; then
-  echo 'rsync is not installed on this computer. rsync is used to copy the application code to your device. Install it using the package manager you use with your OS.'
-  exit 1
-fi
+  project_directory="$(resolve_project_directory "$project_directory")"
+  validate_project_directory "$project_directory"
 
-if ! command -v circup &> /dev/null; then
-  echo 'circup is not installed on this computer. circup is used to install CircuitPython dependencies on your device. Install it by following the instructions in the rshell repository at: https://github.com/adafruit/circup'
-  exit 1
-fi
+  if ! command -v rsync >/dev/null 2>&1; then
+    error 'rsync is not installed on this computer. rsync is used to copy application code to your device. Install it using your OS package manager.'
+    exit 1
+  fi
 
-echo 'Detecting your CircuitPython device...'
-device_path=$(python3 -c 'import circup; print(circup.find_device())')
-if [ "$device_path" == 'None' ]; then
-  echo 'circup could not detect a connected CircuitPython device. Make sure your device is flashed with CircuitPython and connected to your computer with a USB data cable.'
-  exit 1
-fi
-echo "Found device at $device_path"
+  device_path="$(resolve_device_path "$device_path")"
+  echo "Deploying \"$project_directory\" to \"$device_path\""
 
-if [ $install_dependencies = true ] || \
-   [ ! -d "$device_path/lib" ] || \
-   [ -z "$(ls -A "$device_path/lib")" ]; then
-  echo 'Installing dependencies...'
-  circup install --requirement "$project_directory/requirements.txt"
-  echo 'Finished installing dependencies'
-fi
+  requirements_file="$project_directory/requirements.txt"
+  if [ "$install_dependencies" = true ]; then
+    if [ ! -f "$requirements_file" ]; then
+      error "Requirements file not found at \"$requirements_file\". Create a requirements.txt file in the project root, or run deploy without --install-dependencies."
+      exit 1
+    fi
+    should_install_dependencies=true
+  elif [ -f "$requirements_file" ] && { [ ! -d "$device_path/lib" ] || [ -z "$(ls -A "$device_path/lib")" ]; }; then
+    should_install_dependencies=true
+  fi
 
-echo 'Copying application code...'
-rsync --verbose --recursive --delete --checksum \
-  --include='/._*' --exclude "/.*" \
-  --exclude "/boot_out.txt" --exclude "/lib/" \
-  --exclude "/log.txt" \
-  "$project_directory/src/" "$device_path"
-echo 'Finished copying application code'
+  if [ "$should_install_dependencies" = true ]; then
+    if ! command -v circup >/dev/null 2>&1; then
+      error 'circup is not installed on this computer. circup is used to install CircuitPython dependencies on your device. Install it by following the instructions in the circup repository at: https://github.com/adafruit/circup'
+      exit 1
+    fi
+
+    if [ "$dry_run" = true ]; then
+      echo "Dry run: would run circup --path \"$device_path\" install --requirement \"$requirements_file\""
+    else
+      echo 'Installing dependencies...'
+      circup --path "$device_path" install --requirement "$requirements_file"
+      echo 'Finished installing dependencies'
+    fi
+  fi
+
+  echo 'Copying application code...'
+  # Preserve device state files and root dotfiles while removing macOS AppleDouble files
+  rsync_args=(
+    --verbose
+    --recursive
+    --delete
+    --checksum
+    --include='/._*'
+    --exclude='/.*'
+    --exclude='/boot_out.txt'
+    --exclude='/lib/'
+    --exclude='/log.txt'
+  )
+
+  if [ ! -f "$project_directory/src/settings.toml" ]; then
+    rsync_args+=(--exclude='/settings.toml')
+    echo 'Preserving existing settings.toml on device (src/settings.toml not found in project)'
+  else
+    echo 'Overwriting settings.toml on device with src/settings.toml from project'
+  fi
+
+  if [ "$dry_run" = true ]; then
+    rsync_args+=(--dry-run)
+  fi
+
+  rsync "${rsync_args[@]}" -- "$project_directory/src/" "$device_path"
+  echo 'Finished copying application code'
+}
+
+resolve_project_directory() {
+  local explicit_directory="$1"
+  local resolved_directory="${explicit_directory:-${CIRCUITPY_PROJECT_DIR:-}}"
+  local git_root=''
+  local script_directory=''
+  local devtools_directory=''
+  local canonical_git_root=''
+  local superproject=''
+
+  if [ -z "$resolved_directory" ]; then
+    if command -v git >/dev/null 2>&1; then
+      git_root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+    fi
+
+    if [ -n "$git_root" ]; then
+      script_directory="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+      devtools_directory="$(cd "$script_directory/.." && pwd -P)"
+      canonical_git_root="$(cd "$git_root" && pwd -P)"
+      # Resolve the parent repository when run from inside the devtools Git submodule
+      if [ "$canonical_git_root" = "$devtools_directory" ]; then
+        superproject="$(git rev-parse --show-superproject-working-tree 2>/dev/null || true)"
+      fi
+      resolved_directory="${superproject:-$git_root}"
+    else
+      resolved_directory="$PWD"
+    fi
+  fi
+
+  trim_trailing_slashes "$resolved_directory"
+}
+
+validate_project_directory() {
+  local project_directory="$1"
+
+  if [ ! -d "$project_directory" ]; then
+    error "Project directory not found at \"$project_directory\". Check the path passed to --project-dir or CIRCUITPY_PROJECT_DIR."
+    exit 1
+  fi
+
+  if [ ! -d "$project_directory/src" ]; then
+    error "Could not find a \"src\" directory in \"$project_directory\". CircuitPython application code must live in a \"src\" directory; run deploy from your project directory, or specify it with --project-dir or CIRCUITPY_PROJECT_DIR."
+    exit 1
+  fi
+}
+
+resolve_device_path() {
+  local explicit_path="$1"
+  local device_path="${explicit_path:-${CIRCUITPY_DEVICE_PATH:-}}"
+  local mount_root="${CIRCUITPY_MOUNT_ROOT:-}"
+  local current_user=''
+  local media_path=''
+  local run_media_path=''
+
+  if [ -n "$device_path" ]; then
+    device_path="$(trim_trailing_slashes "$device_path")"
+    if [ ! -d "$device_path" ]; then
+      error "CircuitPython device directory not found at \"$device_path\". Check the path passed to --device-path or CIRCUITPY_DEVICE_PATH, and make sure the drive is mounted."
+      return 1
+    fi
+    printf '%s\n' "$device_path"
+    return 0
+  fi
+
+  while [ -n "$mount_root" ] && [ "${mount_root%/}" != "$mount_root" ]; do
+    mount_root="${mount_root%/}"
+  done
+
+  if [[ "${OSTYPE:-}" == darwin* ]]; then
+    device_path="$mount_root/Volumes/CIRCUITPY"
+    if [ ! -d "$device_path" ]; then
+      error "Could not detect a connected CircuitPython device at \"$device_path\". Make sure your device is flashed with CircuitPython and connected with a USB data cable, or specify its mount path with --device-path or CIRCUITPY_DEVICE_PATH."
+      return 1
+    fi
+  elif [[ "${OSTYPE:-}" == linux* ]]; then
+    current_user="${USER:-$(id -un)}"
+    media_path="$mount_root/media/$current_user/CIRCUITPY"
+    run_media_path="$mount_root/run/media/$current_user/CIRCUITPY"
+    if [ -d "$media_path" ]; then
+      device_path="$media_path"
+    elif [ -d "$run_media_path" ]; then
+      device_path="$run_media_path"
+    else
+      error "Could not detect a connected CircuitPython device at \"$media_path\" or \"$run_media_path\". Make sure your device is flashed with CircuitPython and connected with a USB data cable, or specify its mount path with --device-path or CIRCUITPY_DEVICE_PATH."
+      return 1
+    fi
+  else
+    error "Unsupported operating system: \"${OSTYPE:-unknown}\". Automatic device detection supports macOS and Linux; specify your device mount path with --device-path or CIRCUITPY_DEVICE_PATH."
+    return 1
+  fi
+
+  printf '%s\n' "$device_path"
+}
+
+trim_trailing_slashes() {
+  local path="$1"
+  while [ "${#path}" -gt 1 ] && [ "${path%/}" != "$path" ]; do
+    path="${path%/}"
+  done
+  printf '%s\n' "$path"
+}
+
+usage_error() {
+  error "$1"
+  usage >&2
+  exit 2
+}
+
+usage() {
+  local program_name="${0##*/}"
+  printf '%s\n' \
+    "Usage: $program_name [OPTIONS]" \
+    '' \
+    "Deploy a CircuitPython project's src/ directory to a mounted CIRCUITPY drive." \
+    '' \
+    'Options:' \
+    '  -p, --project-dir DIR      Path to the CircuitPython project directory' \
+    '      --device-path DIR      Path to the mounted CIRCUITPY drive' \
+    '  -d, --install-dependencies Install libraries from requirements.txt with circup' \
+    '  -n, --dry-run              Show what would change without modifying the device' \
+    '  -h, --help                 Show this help message and exit' \
+    '' \
+    'Environment variables:' \
+    '  CIRCUITPY_PROJECT_DIR      Default project directory if --project-dir is omitted' \
+    '  CIRCUITPY_DEVICE_PATH      Default device mount path if --device-path is omitted'
+}
+
+error() {
+  printf '%s\n' "$*" >&2
+}
+
+main "$@"
